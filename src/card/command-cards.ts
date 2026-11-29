@@ -304,22 +304,31 @@ export function buildHelpCard(scope: HelpScope, noMention = true, isAdmin = fals
   } else if (scope === 'topic') {
     const lines = [talkLine(noMention, '继续当前会话')];
     if (showGoal) lines.push(goalLine);
-    lines.push('· `/model` → 切换模型 / 推理强度', '· `/context` → 看上下文占比');
+    lines.push(
+      '· `/title <新标题>` → 修改当前话题标题 / 别名',
+      '· `/topics` → 查看本群话题目录',
+      '· `/model` → 切换模型 / 推理强度',
+      '· `/context` → 看上下文占比',
+    );
     if (showCompact) lines.push(compactLine);
     lines.push('· `/help` → 这张速查卡');
     elements.push(
       md('🧵 **话题内** — 每个话题是一个独立会话。'),
       hr(),
       md(lines.join('\n')),
-      note('开新话题：回到主群区 @我 + 内容。'),
+      note('开无@新话题：回主群区发 `/new <标题>`；或 @我 + 内容。'),
     );
   } else {
-    const lines = ['· **@我 + 内容** → 开一个新话题并开始'];
+    const lines = [
+      '· `/new <标题>` → 开一个无 `@` 干净标题的新话题（支持随时 `/title` 改名）',
+      '· `/topics` → 查看本群话题目录',
+      '· **@我 + 内容** → 直接开新话题并开始',
+    ];
     if (showGoal) lines.push(goalLine);
     if (isAdmin && showResume) lines.push('· `/resume` → 恢复历史会话');
     if (isAdmin) lines.push('· `/settings` → 群设置（免@ 开关）');
     lines.push('· `/model` → 需要在话题里用', '· `/help` → 这张速查卡');
-    elements.push(md('👥 **主群区** — @我开话题，每个话题是独立会话。'), hr(), md(lines.join('\n')));
+    elements.push(md('👥 **主群区** — 发 `/new <标题>` 或 @我开话题，每个话题是独立会话。'), hr(), md(lines.join('\n')));
   }
   return card(elements, { header: { title: '🤖 可用命令', template: 'blue' }, summary: '可用命令' });
 }
@@ -473,4 +482,68 @@ export function buildAccountCard(state: AccountCardState): CardObject {
     elements.push(note(state.note));
   }
   return card(elements);
+}
+
+// ── /new · /title · /topics ───────────────────────────────────────────────
+
+export interface TopicRootCardMeta {
+  projectName?: string;
+  createdAt?: number;
+}
+
+/** Top-level root card created by `/new <title>` so the Feishu topic list shows a clean title without `@bot`. */
+export function buildTopicRootCard(title: string, meta?: TopicRootCardMeta): CardObject {
+  const clean = title.trim();
+  const bits: string[] = [];
+  if (meta?.projectName) bits.push(meta.projectName);
+  if (meta?.createdAt) {
+    const d = new Date(meta.createdAt);
+    const pad = (n: number) => String(n).padStart(2, '0');
+    bits.push(`${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`);
+  }
+  const elements: CardElement[] = [
+    md('直接在此话题内回复即可开始对话，随时发 `/title 新标题` 改名。'),
+  ];
+  if (bits.length > 0) {
+    elements.push(note(bits.join(' · ')));
+  }
+  return card(elements, {
+    header: { title: `📌 ${clean}`, template: 'turquoise' },
+    summary: `📌 ${clean}`,
+  });
+}
+
+export interface TopicDirectoryItem {
+  threadId: string;
+  title: string;
+  hasCustomTitle: boolean;
+  updatedAt: number;
+}
+
+function formatTopicTime(ts: number): string {
+  const diffMin = Math.max(0, Math.floor((Date.now() - ts) / 60_000));
+  if (diffMin < 1) return '刚刚';
+  if (diffMin < 60) return `${diffMin}分钟前`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}小时前`;
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Directory card rendered by `/topics` listing recent topics in the current group. */
+export function buildTopicsCard(items: TopicDirectoryItem[], projectName?: string): CardObject {
+  const elements: CardElement[] = [];
+  if (items.length === 0) {
+    elements.push(md('本群还没有记录到任何话题。\n\n在主群区直接发 `/new <标题>` 即可开一个干净标题的新话题。'));
+  } else {
+    const lines = items.map((item, idx) => {
+      const icon = item.hasCustomTitle ? '📌' : '💬';
+      return `${idx + 1}. ${icon} **${item.title}**  ·  ${formatTopicTime(item.updatedAt)}`;
+    });
+    elements.push(md(lines.join('\n')));
+  }
+  elements.push(hr(), note('主群区发 `/new <标题>` 开无@新话题 · 话题内发 `/title <新标题>` 改名'));
+  const title = projectName ? `🗂️ 话题目录（${projectName}）` : '🗂️ 本群话题目录';
+  return card(elements, { header: { title, template: 'blue' }, summary: title });
 }

@@ -191,3 +191,40 @@ export function isManaged(messageId: string): boolean {
 export function forgetManagedCard(messageId: string): void {
   byMessageId.delete(messageId);
 }
+
+/**
+ * Update a persisted CardKit entity directly by `cardId` and `sequence`
+ * (survives bridge restarts where the in-memory `byMessageId` map is empty).
+ * Returns `{ ok, sequence }` so the caller can persist the incremented sequence.
+ */
+export async function updateManagedCardById(
+  channel: LarkChannel,
+  cardId: string,
+  sequence: number,
+  card: object,
+): Promise<{ ok: boolean; sequence: number }> {
+  stampRenderToken(card);
+  const data = await serializeRuntimeCard(card, channel.rawClient);
+  let nextSeq = sequence;
+  const push = async (): Promise<void> => {
+    nextSeq += 1;
+    await channel.rawClient.cardkit.v1.card.update({
+      path: { card_id: cardId },
+      data: { card: { type: 'card_json', data }, sequence: nextSeq, uuid: `u_${cardId}_${nextSeq}` },
+    });
+  };
+  try {
+    await push();
+    return { ok: true, sequence: nextSeq };
+  } catch (err) {
+    log.fail('card', err, { phase: 'managed-update-by-id', cardId, seq: nextSeq, retry: true });
+    await new Promise((r) => setTimeout(r, 3200));
+    try {
+      await push();
+      return { ok: true, sequence: nextSeq };
+    } catch (err2) {
+      log.fail('card', err2, { phase: 'managed-update-by-id-retry', cardId, seq: nextSeq });
+      return { ok: false, sequence: nextSeq };
+    }
+  }
+}

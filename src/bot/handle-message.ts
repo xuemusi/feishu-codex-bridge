@@ -71,7 +71,7 @@ import {
   type SessionTitleBackendConfig,
 } from '../config/schema';
 import { CardDispatcher } from '../card/dispatcher';
-import { sendManagedCard, updateManagedCard } from '../card/managed';
+import { sendManagedCard, updateManagedCard, updateManagedCardById } from '../card/managed';
 import { RunRender } from '../card/run-render';
 import { finalMessageText, initialState, reduce, type RunState } from '../card/run-state';
 import {
@@ -82,6 +82,8 @@ import {
   buildResumeDoneCard,
   buildResumeErrorCard,
   buildResumeLaunchingCard,
+  buildTopicRootCard,
+  buildTopicsCard,
   MC,
   reasoningEffortLabel,
   RES,
@@ -91,6 +93,7 @@ import {
   type HelpScope,
   type ModelCardState,
   type ResumeCardState,
+  type TopicDirectoryItem,
 } from '../card/command-cards';
 import {
   listAccounts,
@@ -206,10 +209,13 @@ import { leaveChat, transferOwnership } from '../project/group-ops';
 import {
   clearSessionTitleJobKey,
   getSession,
+  getTopicMeta,
   listSessions,
+  listTopicMetasByChat,
   patchSession,
   sessionTitleJobKey,
   upsertSession,
+  upsertTopicMeta,
   type SessionRecord,
   type SessionTitlePolicySnapshot,
 } from './session-store';
@@ -1010,6 +1016,12 @@ export function createOrchestrator(
         await handleAccountCommand(msg, text, false);
         return;
       }
+      if (cmd === 'new' || cmd === 'title' || cmd === 'topics') {
+        await channel
+          .send(msg.chatId, { markdown: `\`/${cmd}\` 仅多话题群可用。` }, { replyTo: msg.messageId })
+          .catch(() => undefined);
+        return;
+      }
       const ts = turnSession(msg.chatId, project, msg.senderId);
       if (cmd === 'resume') {
         // 单会话群：就地切回历史会话（重绑本群 session key，不另起话题）。admin 门控在 postResumeCard 内。
@@ -1056,6 +1068,20 @@ export function createOrchestrator(
       }
       if (cmd === 'account') {
         await handleAccountCommand(msg, text, true);
+        return;
+      }
+      if (cmd === 'title') {
+        await handleTopicTitleCommand(msg, text, project);
+        return;
+      }
+      if (cmd === 'topics') {
+        await handleTopicsListCommand(msg, project, true);
+        return;
+      }
+      if (cmd === 'new') {
+        await channel
+          .send(msg.chatId, { markdown: '`/new <标题>` 请到主群区使用（话题外免 @ 直接发）。' }, { replyTo: msg.messageId, replyInThread: true })
+          .catch(() => undefined);
         return;
       }
       if (cmd === 'resume' || cmd === 'settings') {
@@ -1118,6 +1144,20 @@ export function createOrchestrator(
       await handleAccountCommand(msg, text, false);
       return;
     }
+    if (cmd === 'new') {
+      await handleNewTopicCommand(msg, text, project);
+      return;
+    }
+    if (cmd === 'topics') {
+      await handleTopicsListCommand(msg, project, false);
+      return;
+    }
+    if (cmd === 'title') {
+      await channel
+        .send(msg.chatId, { markdown: '`/title <新标题>` 需要在话题里使用（先进入对应话题再发）。' }, { replyTo: msg.messageId })
+        .catch(() => undefined);
+      return;
+    }
     if (cmd === 'clear') {
       await channel
         .send(
@@ -1163,7 +1203,9 @@ export function createOrchestrator(
   };
 
   /** Parse a leading slash command; null otherwise. */
-  function parseCommand(text: string): 'resume' | 'model' | 'settings' | 'help' | 'compact' | 'context' | 'clear' | 'account' | null {
+  function parseCommand(
+    text: string,
+  ): 'resume' | 'model' | 'settings' | 'help' | 'compact' | 'context' | 'clear' | 'account' | 'new' | 'title' | 'topics' | null {
     const m = /^\/(\w+)/.exec(text);
     const name = m?.[1]?.toLowerCase();
     return name === 'resume' ||
@@ -1173,7 +1215,10 @@ export function createOrchestrator(
       name === 'compact' ||
       name === 'context' ||
       name === 'clear' ||
-      name === 'account'
+      name === 'account' ||
+      name === 'new' ||
+      name === 'title' ||
+      name === 'topics'
       ? name
       : null;
   }
@@ -2184,6 +2229,158 @@ export function createOrchestrator(
         log.fail('card', err, { cmd: 'help', scope }),
       );
       log.info('card', 'help', { scope });
+    });
+  }
+
+  /** Extract normalized single-line argument after a leading slash command (max 60 chars). */
+  function extractTopicTitleArg(text: string): string {
+    return text.replace(/^\/\w+\s*/u, '').replace(/\s+/g, ' ').trim().slice(0, 60);
+  }
+
+  /** `/new <title>` (main group area): post a clean bot root card (no `@bot` prefix) and open a topic under it. */
+  async function handleNewTopicCommand(msg: NormalizedMessage, text: string, project?: Project): Promise<void> {
+    await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
+      const title = extractTopicTitleArg(text);
+      if (!title) {
+        await channel
+          .send(msg.chatId, { markdown: '用法：`/new <标题>`，例如 `/new 腾讯云OOM根治`（主群区免 @ 直接发）。' }, { replyTo: msg.messageId })
+          .catch(() => undefined);
+        return;
+      }
+      const now = Date.now();
+      const rootCard = buildTopicRootCard(title, { projectName: project?.name, createdAt: now });
+      let sent: { messageId: string; cardId: string };
+      try {
+        sent = await sendManagedCard(channel, msg.chatId, rootCard);
+      } catch (err) {
+        log.fail('card', err, { cmd: 'new', phase: 'root-card' });
+        await channel
+          .send(msg.chatId, { markdown: `❌ 创建话题卡片失败：${err instanceof Error ? err.message : String(err)}` }, { replyTo: msg.messageId })
+          .catch(() => undefined);
+        return;
+      }
+      let replyMsgId: string | undefined;
+      try {
+        const replied = await channel.rawClient.im.v1.message.reply({
+          path: { message_id: sent.messageId },
+          data: {
+            msg_type: 'text',
+            content: JSON.stringify({ text: '👇 话题已建好，直接在这里发消息即可开始对话（随时发 /title 新标题 改名）。' }),
+            reply_in_thread: true,
+          },
+        });
+        replyMsgId = (replied as { data?: { message_id?: string } }).data?.message_id;
+      } catch (err) {
+        log.fail('card', err, { cmd: 'new', phase: 'open-thread' });
+      }
+      const threadId = replyMsgId ? await getThreadId(channel, replyMsgId, 4) : undefined;
+      if (threadId) {
+        await upsertTopicMeta({
+          threadId,
+          chatId: msg.chatId,
+          title,
+          rootMessageId: sent.messageId,
+          rootCardId: sent.cardId,
+          rootCardSeq: 0,
+          createdAt: now,
+          updatedAt: now,
+        }).catch((err) => log.fail('card', err, { cmd: 'new', phase: 'save-meta' }));
+      }
+      void addReaction(msg.messageId, 'DONE');
+      log.info('card', 'new-topic', { title, rootMessageId: sent.messageId, threadId: threadId ?? null });
+    });
+  }
+
+  /** `/title <new title>` (inside a topic): update the root card title in place if bot-owned, and persist custom alias. */
+  async function handleTopicTitleCommand(msg: NormalizedMessage, text: string, project?: Project): Promise<void> {
+    if (!msg.threadId) return;
+    await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
+      const newTitle = extractTopicTitleArg(text);
+      if (!newTitle) {
+        await channel
+          .send(msg.chatId, { markdown: '用法：`/title <新标题>`，例如 `/title 腾讯云OOM根治（已解决）`。' }, { replyTo: msg.messageId, replyInThread: true })
+          .catch(() => undefined);
+        return;
+      }
+      const now = Date.now();
+      const existing = await getTopicMeta(msg.threadId!);
+      if (existing?.rootCardId) {
+        const updatedCard = buildTopicRootCard(newTitle, {
+          projectName: project?.name,
+          createdAt: existing.createdAt,
+        });
+        const res = await updateManagedCardById(channel, existing.rootCardId, existing.rootCardSeq ?? 0, updatedCard);
+        await upsertTopicMeta({
+          ...existing,
+          title: newTitle,
+          rootCardSeq: res.sequence,
+          updatedAt: now,
+        }).catch((err) => log.fail('card', err, { cmd: 'title', phase: 'save-meta' }));
+        const replyText = res.ok
+          ? `✅ 话题标题已更新为：**${newTitle}**`
+          : `✅ 已记录新标题 **${newTitle}**（根卡片原地刷新失败，但 \`/topics\` 目录已更新）。`;
+        await channel
+          .send(msg.chatId, { markdown: replyText }, { replyTo: msg.messageId, replyInThread: true })
+          .catch(() => undefined);
+        log.info('card', 'title-update', { threadId: msg.threadId, newTitle, cardUpdated: res.ok });
+        return;
+      }
+      await upsertTopicMeta({
+        threadId: msg.threadId!,
+        chatId: msg.chatId,
+        title: newTitle,
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      }).catch((err) => log.fail('card', err, { cmd: 'title', phase: 'save-alias' }));
+      await channel
+        .send(
+          msg.chatId,
+          { markdown: `✅ 已将本话题别名设为：**${newTitle}**\n（可在 \`/topics\` 目录中按此名称查找；老话题首条由用户发出，飞书不支持原地修改首条显示，新话题请用 \`/new 标题\` 开）。` },
+          { replyTo: msg.messageId, replyInThread: true },
+        )
+        .catch(() => undefined);
+      log.info('card', 'title-alias', { threadId: msg.threadId, newTitle });
+    });
+  }
+
+  /** `/topics`: list recent topics in the current group, preferring custom titles over session summaries. */
+  async function handleTopicsListCommand(msg: NormalizedMessage, project: Project | undefined, inThread: boolean): Promise<void> {
+    await withTrace({ chatId: msg.chatId, msgId: msg.messageId }, async () => {
+      const [metas, allSessions] = await Promise.all([
+        listTopicMetasByChat(msg.chatId),
+        listSessions(),
+      ]);
+      const byThread = new Map<string, TopicDirectoryItem>();
+      for (const s of allSessions) {
+        if (s.chatId !== msg.chatId || s.threadId === msg.chatId) continue;
+        // Strip roleSuffix (e.g. "omt_xxx#ro") to merge cleanly with Feishu threadId
+        const baseThreadId = s.threadId.split('#')[0] ?? s.threadId;
+        const prev = byThread.get(baseThreadId);
+        if (!prev || s.updatedAt > prev.updatedAt) {
+          byThread.set(baseThreadId, {
+            threadId: baseThreadId,
+            title: (s.summary || '(无摘要)').replace(/\s+/g, ' ').trim().slice(0, 60),
+            hasCustomTitle: false,
+            updatedAt: s.updatedAt,
+          });
+        }
+      }
+      for (const m of metas) {
+        const prev = byThread.get(m.threadId);
+        byThread.set(m.threadId, {
+          threadId: m.threadId,
+          title: m.title,
+          hasCustomTitle: true,
+          updatedAt: Math.max(m.updatedAt, prev?.updatedAt ?? 0),
+        });
+      }
+      const items = [...byThread.values()]
+        .sort((a, b) => b.updatedAt - a.updatedAt)
+        .slice(0, 20);
+      await sendManagedCard(channel, msg.chatId, buildTopicsCard(items, project?.name), msg.messageId, inThread).catch((err) =>
+        log.fail('card', err, { cmd: 'topics' }),
+      );
+      log.info('card', 'topics', { count: items.length });
     });
   }
 

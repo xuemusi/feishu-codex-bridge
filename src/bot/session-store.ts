@@ -91,10 +91,27 @@ export interface SessionTitleJob {
   updatedAt: number;
 }
 
+export interface TopicMetaRecord {
+  /** Feishu topic thread_id (e.g. omt_...) */
+  threadId: string;
+  chatId: string;
+  /** User-chosen topic title (via /new or /title) */
+  title: string;
+  /** Top-level root card message_id created by /new (if any) */
+  rootMessageId?: string;
+  /** CardKit entity card_id of the root card (enables /title in-place update across restarts) */
+  rootCardId?: string;
+  /** Monotonic CardKit update sequence for rootCardId */
+  rootCardSeq?: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 interface StoreFile {
   version: number;
   sessions: SessionRecord[];
   titleJobs: SessionTitleJob[];
+  topicMetas?: TopicMetaRecord[];
 }
 
 // v3：在 sessions 绑定外新增按 backend+sessionId 去重的持久 titleJobs。
@@ -119,7 +136,7 @@ function migrate(raw: Record<string, unknown>): SessionRecord {
 }
 
 function emptyStore(): StoreFile {
-  return { version: FILE_VERSION, sessions: [], titleJobs: [] };
+  return { version: FILE_VERSION, sessions: [], titleJobs: [], topicMetas: [] };
 }
 
 async function readStoreIn(file: string): Promise<StoreFile> {
@@ -135,7 +152,8 @@ async function readStoreIn(file: string): Promise<StoreFile> {
       typeof parsed.version === 'number' && parsed.version >= 3 && Array.isArray(parsed.titleJobs)
         ? (parsed.titleJobs as SessionTitleJob[])
         : [];
-    return { version: FILE_VERSION, sessions, titleJobs };
+    const topicMetas = Array.isArray(parsed.topicMetas) ? (parsed.topicMetas as TopicMetaRecord[]) : [];
+    return { version: FILE_VERSION, sessions, titleJobs, topicMetas };
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return emptyStore();
     throw err;
@@ -169,7 +187,12 @@ function withLock<T>(fn: () => Promise<T>): Promise<T> {
 async function write(store: StoreFile): Promise<void> {
   await mkdir(dirname(paths.sessionsFile), { recursive: true });
   const tmp = `${paths.sessionsFile}.tmp-${process.pid}-${randomUUID()}`;
-  const body: StoreFile = { version: FILE_VERSION, sessions: store.sessions, titleJobs: store.titleJobs };
+  const body: StoreFile = {
+    version: FILE_VERSION,
+    sessions: store.sessions,
+    titleJobs: store.titleJobs,
+    ...(store.topicMetas && store.topicMetas.length > 0 ? { topicMetas: store.topicMetas } : {}),
+  };
   await writeFile(tmp, `${JSON.stringify(body, null, 2)}\n`, 'utf8');
   await rename(tmp, paths.sessionsFile);
 }
@@ -293,5 +316,26 @@ export async function updateSessionTitleJob(
     store.titleJobs[idx] = { ...replacement, updatedAt: Date.now() };
     await write(store);
     return true;
+  });
+}
+
+export async function getTopicMeta(threadId: string): Promise<TopicMetaRecord | undefined> {
+  return (await read()).topicMetas?.find((item) => item.threadId === threadId);
+}
+
+export async function listTopicMetasByChat(chatId: string): Promise<TopicMetaRecord[]> {
+  return ((await read()).topicMetas ?? []).filter((item) => item.chatId === chatId);
+}
+
+/** Insert or update custom topic metadata keyed by Feishu threadId. */
+export async function upsertTopicMeta(meta: TopicMetaRecord): Promise<void> {
+  return withLock(async () => {
+    const store = await read();
+    const list = store.topicMetas ?? [];
+    const idx = list.findIndex((item) => item.threadId === meta.threadId);
+    if (idx === -1) list.push(meta);
+    else list[idx] = meta;
+    store.topicMetas = list;
+    await write(store);
   });
 }
