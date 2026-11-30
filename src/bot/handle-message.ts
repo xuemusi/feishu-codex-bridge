@@ -2475,6 +2475,8 @@ export function createOrchestrator(
     }
     const switcher = resolveAccountSwitcher(cfg.preferences?.accountSwitcher);
     const arg = rawText.replace(/^\/account\b/i, '').trim();
+    const showFree = /^all$/i.test(arg);
+    const switchTarget = showFree ? '' : arg;
 
     if (!switcher) {
       const state: AccountCardState = {
@@ -2489,9 +2491,9 @@ export function createOrchestrator(
     }
 
     let noteText: string | undefined;
-    if (arg) {
+    if (switchTarget) {
       try {
-        const res = await switchAccount(switcher, arg);
+        const res = await switchAccount(switcher, switchTarget);
         noteText = res.ok ? `✅ ${res.output}` : `❌ 切换失败：${res.output}`;
       } catch (err) {
         noteText = `❌ ${err instanceof Error ? err.message : String(err)}`;
@@ -2512,6 +2514,7 @@ export function createOrchestrator(
       configured: true,
       sourceLabel: switcher.kind === 'cockpit' ? 'Cockpit Tools' : '自定义 CLI',
       accounts,
+      showFree,
       createdAt: Date.now(),
       note: noteText,
     };

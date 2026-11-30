@@ -27,6 +27,8 @@ export interface AccountEntry {
   id: string;
   label: string;
   active: boolean;
+  /** Optional normalized subscription tier (e.g. "PRO", "ULTRA", "FREE") */
+  tier?: string;
   quota?: AccountQuotaSummary;
 }
 
@@ -307,10 +309,11 @@ export function mapCockpitAccounts(
     .map((a) => {
       const id = a.id!.trim();
       const email = (a.email ?? id).trim();
-      const tier = a.subscription_tier ? ` [${a.subscription_tier}]` : '';
+      const normalizedTier = a.subscription_tier?.trim().toUpperCase() || undefined;
+      const tier = normalizedTier ? ` [${normalizedTier}]` : '';
       const active = Boolean(a.is_current || (currentId && currentId === id));
       const quota = a.email ? quotaReader(a.email) : undefined;
-      return { id, label: `${email}${tier}`, active, quota };
+      return { id, label: `${email}${tier}`, active, ...(normalizedTier ? { tier: normalizedTier } : {}), quota };
     });
 }
 

@@ -408,8 +408,15 @@ export interface AccountCardState {
   configured: boolean;
   sourceLabel?: string;
   accounts: AccountEntry[];
+  /** When false/omitted, inactive FREE-tier accounts are hidden by default. */
+  showFree?: boolean;
   createdAt: number;
   note?: string;
+}
+
+function isFreeAccount(a: AccountEntry): boolean {
+  if (a.tier) return a.tier.toUpperCase() === 'FREE';
+  return /\[FREE\]\s*$/i.test(a.label);
 }
 
 export function buildAccountCard(state: AccountCardState): CardObject {
@@ -452,7 +459,13 @@ export function buildAccountCard(state: AccountCardState): CardObject {
     elements.push(md('未获取到任何账号，请先在本机 CLI 登录添加账号后点「刷新列表」。'));
     elements.push(actions([button('🔄 刷新列表', { a: ACC.refresh })]));
   } else {
-    const quotaLines = state.accounts.map((a) => {
+    const filtered = state.showFree
+      ? state.accounts
+      : state.accounts.filter((a) => a.active || !isFreeAccount(a));
+    const visibleAccounts = filtered.length > 0 ? filtered : state.accounts;
+    const hiddenFreeCount = state.accounts.length - visibleAccounts.length;
+
+    const quotaLines = visibleAccounts.map((a) => {
       const prefix = a.active ? '✅' : '·';
       const q = a.quota ? ` — \`${a.quota.shortText}\`` : '';
       return `${prefix} **${a.label}**${q}`;
@@ -464,7 +477,7 @@ export function buildAccountCard(state: AccountCardState): CardObject {
           actionId: ACC.pick,
           placeholder: '选择要切换的账号',
           initial: current?.id,
-          options: state.accounts.map((a) => {
+          options: visibleAccounts.map((a) => {
             const q = a.quota ? ` (${a.quota.shortText})` : '';
             return {
               label: `${a.active ? '✅ ' : ''}${a.label}${q}`,
@@ -475,7 +488,11 @@ export function buildAccountCard(state: AccountCardState): CardObject {
         button('🔄 刷新', { a: ACC.refresh }),
       ]),
     );
-    elements.push(note('额度缩写：G = Gemini · C = Claude/GPT（前为5h窗口，后为周额度）· F = Flash'));
+    const footerParts = ['额度缩写：G = Gemini · C = Claude/GPT（前为5h窗口，后为周额度）· F = Flash'];
+    if (hiddenFreeCount > 0) {
+      footerParts.push(`已隐藏 ${hiddenFreeCount} 个 FREE 免费号 · 发 /account all 查看全部`);
+    }
+    elements.push(note(footerParts.join('\n')));
   }
 
   if (state.note) {

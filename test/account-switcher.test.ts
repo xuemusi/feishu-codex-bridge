@@ -81,9 +81,60 @@ describe('account-switcher', () => {
         id: 'id-1',
         label: 'a@example.com [PRO]',
         active: true,
+        tier: 'PRO',
         quota: { geminiPro: 100, claude: 80, flash: 100, shortText: 'G:100% C:80% F:100%' },
       },
     ]);
+  });
+
+  it('hides inactive FREE accounts by default and shows them when showFree is true', () => {
+    const accounts = [
+      { id: 'pro-1', label: 'pro@example.com [PRO]', active: true, tier: 'PRO' },
+      { id: 'free-1', label: 'free@example.com [FREE]', active: false, tier: 'FREE' },
+    ];
+    const defaultCard = JSON.stringify(
+      buildAccountCard({
+        chatId: 'c1',
+        requesterOpenId: 'u1',
+        configured: true,
+        accounts,
+        createdAt: Date.now(),
+      }),
+    );
+    expect(defaultCard).toContain('pro@example.com [PRO]');
+    expect(defaultCard).not.toContain('free@example.com [FREE]');
+    expect(defaultCard).toContain('已隐藏 1 个 FREE 免费号');
+
+    const allCard = JSON.stringify(
+      buildAccountCard({
+        chatId: 'c1',
+        requesterOpenId: 'u1',
+        configured: true,
+        accounts,
+        showFree: true,
+        createdAt: Date.now(),
+      }),
+    );
+    expect(allCard).toContain('free@example.com [FREE]');
+    expect(allCard).not.toContain('已隐藏');
+  });
+
+  it('keeps the active FREE account visible so current login is never hidden', () => {
+    const accounts = [
+      { id: 'pro-1', label: 'pro@example.com [PRO]', active: false, tier: 'PRO' },
+      { id: 'free-1', label: 'free@example.com [FREE]', active: true, tier: 'FREE' },
+    ];
+    const card = JSON.stringify(
+      buildAccountCard({
+        chatId: 'c1',
+        requesterOpenId: 'u1',
+        configured: true,
+        accounts,
+        createdAt: Date.now(),
+      }),
+    );
+    expect(card).toContain('free@example.com [FREE]');
+    expect(card).not.toContain('已隐藏');
   });
 
   it('summarizes Cockpit quota cache models into G/C/F percentages', () => {
