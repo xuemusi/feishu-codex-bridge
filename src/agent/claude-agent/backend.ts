@@ -247,6 +247,12 @@ export class ClaudeAgentBackend implements AgentBackend {
       // supportedModels() is exposed on an initialized SDK Query rather than as
       // a package-level function. An idle streaming input lets the CLI initialize
       // without submitting a user turn or spending model tokens.
+      //
+      // Load the user-level settings exactly like a real run: provider options
+      // (ANTHROPIC_BASE_URL / auth) and custom model catalogs (modelPicker) live
+      // in ~/.claude/settings.json. With `settingSources: []` the SDK CLI falls
+      // back to its built-in aliases, so a gateway's real model list never reaches
+      // the /model card.
       query = sdk.query({
         prompt: idleClaudeInput(abortController.signal),
         options: {
@@ -256,7 +262,8 @@ export class ClaudeAgentBackend implements AgentBackend {
           tools: [],
           skills: [],
           mcpServers: {},
-          settingSources: [],
+          settingSources: ['user'],
+          env: bridgeClaudeEnv(),
         },
       });
       const discovered = await withAbortDeadline(query.supportedModels(), abortController);
@@ -385,6 +392,26 @@ export class ClaudeAgentBackend implements AgentBackend {
 
 const EFFORTS: ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh'];
 
+/** Claude Code's built-in alias ids stay valid when a gateway maps them to a
+ * concrete model (ANTHROPIC_DEFAULT_*_MODEL). The SDK reports the mapped target
+ * as the alias's displayName, so Opus/Sonnet/Haiku can look like three identical
+ * rows in the /model card. Keep the alias selectable but name it. */
+const ALIAS_NAMES: Record<string, string> = {
+  default: 'Default',
+  opus: 'Opus',
+  sonnet: 'Sonnet',
+  haiku: 'Haiku',
+  fable: 'Fable',
+};
+
+function modelLabel(id: string, reported?: string): string {
+  const raw = reported || id;
+  const alias = ALIAS_NAMES[id.toLowerCase()];
+  if (!alias) return raw;
+  if (raw.toLowerCase().startsWith(alias.toLowerCase())) return raw;
+  return `${alias} → ${raw}`;
+}
+
 function mapClaudeModel(model: ClaudeModelInfo, index: number): ModelInfo {
   const reported = model.supportedEffortLevels as ReasoningEffort[] | undefined;
   const supportedEfforts = model.supportsEffort === false ? [] : (reported?.length ? reported : EFFORTS);
@@ -393,7 +420,7 @@ function mapClaudeModel(model: ClaudeModelInfo, index: number): ModelInfo {
     : (supportedEfforts[0] ?? 'medium');
   return {
     id: model.value,
-    displayName: model.displayName || model.value,
+    displayName: modelLabel(model.value, model.displayName),
     description: model.description ?? '',
     supportedEfforts,
     defaultEffort,
